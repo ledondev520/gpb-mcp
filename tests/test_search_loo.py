@@ -4,9 +4,56 @@ Fixture: one leave-one-out leg answers 429. The test is written from the CALLER'
 code that never reads `complete` must not receive a plausible-looking expanders list.
 Run: venv/bin/python -m pytest -q tests/  (or plain: venv/bin/python tests/test_search_loo.py)
 """
-import json, sys, pathlib
+import io
+import json
+import pathlib
+import sys
+import urllib.error
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import server
+
+
+def test_retry_plan_uses_retry_after_for_board_rate_limit():
+    retry, delay, reason = server._retry_plan(
+        429, {'error': {'code': 'BOARD_RATE_LIMIT'}}, 0, retry_after='2.5'
+    )
+    assert retry is True
+    assert delay == 2.5
+    assert 'Retry-After' in reason
+
+
+def test_call_honours_retry_after_header(monkeypatch, tmp_path):
+    key = tmp_path / 'key'
+    key.write_text('token')
+    monkeypatch.setattr(server, 'KEY_FILE', key)
+    sleeps, calls = [], []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def urlopen(request, timeout):
+        calls.append((request, timeout))
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(
+                request.full_url, 429, 'limited', {'Retry-After': '2.5'},
+                io.BytesIO(b'{"error": {"code": "BOARD_RATE_LIMIT"}}')
+            )
+        return Response()
+
+    monkeypatch.setattr(server.urllib.request, 'urlopen', urlopen)
+    monkeypatch.setattr(server.time, 'sleep', sleeps.append)
+
+    assert server._call('GET', '/v1/me') == {'ok': True}
+    assert len(calls) == 2 and sleeps == [2.5]
 
 def _fake_call_factory(fail_word):
     def fake(method, path, payload=None, idem=False):

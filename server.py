@@ -26,6 +26,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from email.utils import parsedate_to_datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -43,7 +45,20 @@ mcp = MCPServer("gpb")
 MAX_RETRIES = 3
 
 
-def _retry_plan(status: int, body: dict, attempt: int):
+def _retry_after_seconds(value):
+    """Parse Retry-After's seconds form or HTTP-date form without making it mandatory."""
+    if value is None:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            return max(0.0, (parsedate_to_datetime(str(value))-datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _retry_plan(status: int, body: dict, attempt: int, retry_after=None):
     """Should this failure be retried, after how long, and why not if not.
 
     Ticket #5. The point is not to retry more, it is to refuse to retry what cannot
@@ -64,6 +79,8 @@ def _retry_plan(status: int, body: dict, attempt: int):
         if code == "DAILY_LIMIT":
             return False, 0, "daily quota exhausted; it resets at UTC midnight, not on retry"
         # BOARD_RATE_LIMIT replenishes in about a second
+        if (delay := _retry_after_seconds(retry_after)) is not None:
+            return attempt < MAX_RETRIES, delay, "board rate limit; honoring Retry-After"
         return attempt < MAX_RETRIES, 1.0 + attempt, "board rate limit, replenishes quickly"
     if status in (502, 503, 504) or code in ("TimeoutError", "URLError", "EMPTY_BODY"):
         return attempt < MAX_RETRIES, 0.5 * (2 ** attempt), f"transient transport ({code or status})"
@@ -97,6 +114,7 @@ def _call(method: str, path: str, payload: dict | None = None, idem: bool = Fals
     while True:
         req = urllib.request.Request(f"{BASE}{path}", data=data, headers=headers,
                                      method=method)
+        retry_after = None
         try:
             with urllib.request.urlopen(req, timeout=45) as r:
                 raw = r.read()
@@ -109,6 +127,7 @@ def _call(method: str, path: str, payload: dict | None = None, idem: bool = Fals
                 else:
                     return json.loads(raw)
         except urllib.error.HTTPError as e:
+            retry_after = e.headers.get("Retry-After")
             raw = e.read().decode(errors="replace")
             try:
                 out = {"http_status": e.code, **json.loads(raw)}
@@ -118,7 +137,7 @@ def _call(method: str, path: str, payload: dict | None = None, idem: bool = Fals
         except Exception as e:  # network, timeout, DNS
             out = {"error": {"code": type(e).__name__, "message": str(e)[:300]}}
 
-        again, delay, why = _retry_plan(out.get("http_status", 0), out, attempt)
+        again, delay, why = _retry_plan(out.get("http_status", 0), out, attempt, retry_after=retry_after)
         if not again:
             if why:
                 out["retry_reason"] = f"not retried: {why}"
